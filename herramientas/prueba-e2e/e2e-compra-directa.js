@@ -1,4 +1,4 @@
-/* La compra directa como TICKET completo (v7.42).
+/* La compra directa como TICKET completo, por insumo y en unidad base (v7.43).
 
    DE DÓNDE VIENE ESTA PRUEBA
 
@@ -20,6 +20,15 @@
    1. Un ticket, varias líneas, UN folio. Cocina va a la tienda y trae cinco
       cosas en un solo ticket; esa es la unidad que después factura el
       proveedor.
+   1b. Se captura por INSUMO y en unidad base, no por presentación. "Compré 2
+      paquetes de 500 g de pechuga, $180" se captura como 1,000 g y $180,
+      aunque no exista ninguna presentación de 500 g. Ocho insumos tienen
+      presentaciones con `contenido` distinto según el proveedor (pechuga 250
+      vs 1000, mantequilla 90 vs 1000…), y tocar la equivocada metía 4× de
+      más. Sin presentación no hay conversión que fallar.
+   1c. El costo que se teclea es el TOTAL del ticket; el unitario lo deriva el
+      sistema y lo enseña, con un aviso si se sale del promedio — que es lo
+      que caza el error de teclear la cantidad en la unidad equivocada.
    2. Una sola llamada a fn_registrar_compra_directa. Antes eran dos escrituras
       sueltas desde el navegador y si la segunda fallaba quedaba la compra sin
       su entrada al inventario.
@@ -48,18 +57,26 @@ const DB={
   sucursales:[{id:"suc-1",nombre:"Roma",activa:true}],
   proveedores:[{id:"prov-tort",nombre:"Proveedor Tortilla",tipo_flujo_id:"tf-m",activo:true}],
   insumos:[
-    {id:"ins-nopal",nombre:"TORTILLA DE NOPAL GRANDE",unidad_base:"pz",tipo_control:"inventariable",activo:true,preparacion_id:null},
-    {id:"ins-jabon",nombre:"JABON ROMA",unidad_base:"g",tipo_control:"gasto",categoria_gasto:"Limpieza",activo:true,preparacion_id:null},
+    {id:"ins-pavo",nombre:"PECHUGA PAVO",unidad_base:"g",tipo_control:"inventariable",activo:true,preparacion_id:null},
+    {id:"ins-jabon",nombre:"JABON ROMA",unidad_base:"pz",tipo_control:"gasto",categoria_gasto:"Limpieza",activo:true,preparacion_id:null},
+    {id:"ins-salsa",nombre:"SALSA VERDE CASA",unidad_base:"lt",tipo_control:"preparacion",activo:true,preparacion_id:"prep-1"},
   ],
   catalogo:[
-    {id:"c-nopal",sku:"ABA-016",articulo:"TORTILLA DE NOPAL",tipo_producto:"ABARROTES",unidad_id:"u-kg",
-     costo_referencia:53,proveedor_id:"prov-tort",aplica_iva:false,activo:true,
-     insumo_id:"ins-nopal",contenido:7.7,inventario_almacen_id:null,notas:null},
+    // Las dos presentaciones del pavo con contenido contradictorio: 250 g en
+    // una tienda, 1000 g en la otra. Son justo las que ANTES se podían
+    // confundir; ahora no se eligen y están aquí para comprobar que la
+    // captura ya no las usa.
+    {id:"c-pavo-250",sku:"CAR-010",articulo:"JAMON VIRGINIA(250GR)",tipo_producto:"CARNES",unidad_id:"u-pz",
+     costo_referencia:65.5,proveedor_id:"prov-tort",aplica_iva:true,activo:true,
+     insumo_id:"ins-pavo",contenido:250,inventario_almacen_id:null,notas:null},
+    {id:"c-pavo-1000",sku:"CAR-011",articulo:"PECHUGA PAVO",tipo_producto:"CARNES",unidad_id:"u-kg",
+     costo_referencia:180,proveedor_id:"prov-tort",aplica_iva:false,activo:true,
+     insumo_id:"ins-pavo",contenido:1000,inventario_almacen_id:null,notas:null},
     {id:"c-jabon",sku:"LIM-001",articulo:"JABON ROMA",tipo_producto:"LIMPIEZA",unidad_id:"u-pz",
-     costo_referencia:74,proveedor_id:"prov-tort",aplica_iva:true,activo:true,
-     insumo_id:"ins-jabon",contenido:1000,inventario_almacen_id:null,notas:null},
+     costo_referencia:37,proveedor_id:"prov-tort",aplica_iva:true,activo:true,
+     insumo_id:"ins-jabon",contenido:1,inventario_almacen_id:null,notas:null},
   ],
-  inventario_sucursal:[{id:"iv-nopal",sucursal_id:"suc-1",insumo_id:"ins-nopal",existencia:100,costo_promedio:6.88}],
+  inventario_sucursal:[{id:"iv-pavo",sucursal_id:"suc-1",insumo_id:"ins-pavo",existencia:1579,costo_promedio:0.18}],
   productos_venta:[],recetas:[],producciones:[],produccion_consumo:[],
   pedidos:[],pedido_detalle:[],pedido_proveedor_estatus:[],
   inventario_almacen:[],lotes_almacen:[],movimientos_almacen:[],salidas_peps:[],
@@ -104,7 +121,7 @@ function rpcCompraDirecta(p){
   const fstr=hoy.replace(/-/g,"");
   const n=DB.pedidos.filter(x=>String(x.numero_pedido||"").startsWith("CD-"+fstr)).length+1;
   const folio="CD-"+fstr+"-"+String(n).padStart(3,"0");
-  let total=0;p.p_lineas.forEach(l=>{total+=Math.round(l.cantidad*l.costo_unitario*100)/100;});
+  let total=0;p.p_lineas.forEach(l=>{total+=Math.round(l.costo_total*100)/100;});
 
   const ped={id:"ped-"+(++genN),numero_pedido:folio,fecha:hoy,sucursal_id:p.p_sucursal_id,
     estatus:"cerrado",total_teorico:total,total_real:total,created_at:new Date().toISOString()};
@@ -119,41 +136,43 @@ function rpcCompraDirecta(p){
 
   let aInv=0,aGasto=0;
   p.p_lineas.forEach(l=>{
-    const cat=DB.catalogo.find(c=>c.id===l.catalogo_id);
-    const ins=DB.insumos.find(i=>i.id===cat.insumo_id);
-    const contenido=parseFloat(cat.contenido)||1;
-    const pd={id:"pd-"+(++genN),pedido_id:ped.id,catalogo_id:cat.id,proveedor_id:p.p_proveedor_id,
-      cantidad:l.cantidad,cantidad_base:l.cantidad*contenido,
-      costo_referencia:l.costo_unitario,costo_real:l.costo_unitario};
+    const ins=DB.insumos.find(i=>i.id===l.insumo_id);
+    if(!ins)throw new Error("insumo inexistente");
+    if(ins.tipo_control==="preparacion")throw new Error("es una preparacion");
+    const ctotal=Math.round(l.costo_total*100)/100;
+    // La cantidad YA viene en unidad base. No hay `contenido` que aplicar:
+    // ése es el punto entero de la v8.3.
+    const cunit=Math.round((ctotal/l.cantidad)*1e6)/1e6;
+
+    const pd={id:"pd-"+(++genN),pedido_id:ped.id,catalogo_id:null,insumo_id:ins.id,
+      proveedor_id:p.p_proveedor_id,cantidad:l.cantidad,cantidad_base:l.cantidad,
+      costo_referencia:cunit,costo_real:cunit};
     DB.pedido_detalle.push(pd);
     DB.recepcion_detalle.push({id:"rd-"+(++genN),recepcion_id:rec.id,pedido_detalle_id:pd.id,
       cantidad_pedida:l.cantidad,cantidad_recibida:l.cantidad,estatus_linea:"completo"});
     const cd={id:"cd-"+(++genN),folio,pedido_id:ped.id,sucursal_id:p.p_sucursal_id,
-      proveedor_id:p.p_proveedor_id,catalogo_id:cat.id,cantidad:l.cantidad,
-      costo_unitario:l.costo_unitario,costo_total:Math.round(l.cantidad*l.costo_unitario*100)/100,
-      metodo_pago:p.p_metodo_pago,fecha:hoy,nota:p.p_nota,registrado_por:p.p_registrado_por,
-      created_at:new Date().toISOString()};
+      proveedor_id:p.p_proveedor_id,catalogo_id:null,insumo_id:ins.id,cantidad:l.cantidad,
+      costo_unitario:cunit,costo_total:ctotal,metodo_pago:p.p_metodo_pago,fecha:hoy,
+      nota:p.p_nota,registrado_por:p.p_registrado_por,created_at:new Date().toISOString()};
     DB.compras_directas.push(cd);
 
     if(ins.tipo_control==="gasto"){
       DB.gastos_operativos.push({id:"g-"+(++genN),categoria:ins.categoria_gasto||"Otros",
-        descripcion:`${cat.articulo} x ${l.cantidad} (compra directa ${folio})`,
-        monto:Math.round(l.cantidad*l.costo_unitario*100)/100,
-        metodo_pago:p.p_metodo_pago,fecha:hoy,created_at:new Date().toISOString()});
+        descripcion:`${ins.nombre} x ${l.cantidad} ${ins.unidad_base||""} (compra directa ${folio})`,
+        monto:ctotal,metodo_pago:p.p_metodo_pago,fecha:hoy,created_at:new Date().toISOString()});
       aGasto++;
     }else{
-      const cantBase=l.cantidad*contenido, costoBase=l.costo_unitario/contenido;
       let inv=DB.inventario_sucursal.find(v=>v.sucursal_id===p.p_sucursal_id&&v.insumo_id===ins.id);
       if(!inv){inv={id:"iv-"+(++genN),sucursal_id:p.p_sucursal_id,insumo_id:ins.id,existencia:0,costo_promedio:0};DB.inventario_sucursal.push(inv);}
       const ex=parseFloat(inv.existencia)||0, cp=parseFloat(inv.costo_promedio)||0;
-      inv.existencia=Math.round((ex+cantBase)*1000)/1000;
+      inv.existencia=Math.round((ex+l.cantidad)*1000)/1000;
       inv.costo_promedio=(ex>0&&cp>0)
-        ? Math.round(((ex*cp+cantBase*costoBase)/(ex+cantBase))*10000)/10000
-        : Math.round(costoBase*10000)/10000;
+        ? Math.round(((ex*cp+l.cantidad*cunit)/(ex+l.cantidad))*10000)/10000
+        : Math.round(cunit*10000)/10000;
       DB.movimientos_sucursal.push({id:"mv-"+(++genN),sucursal_id:p.p_sucursal_id,insumo_id:ins.id,
-        tipo:"entrada_compra_directa",cantidad:cantBase,costo_unitario:costoBase,fecha:hoy,
+        tipo:"entrada_compra_directa",cantidad:l.cantidad,costo_unitario:cunit,fecha:hoy,
         recepcion_id:rec.id,compra_directa_id:cd.id,created_at:new Date().toISOString(),
-        nota:`Compra directa ${folio}: ${l.cantidad} x ${cat.articulo}`});
+        nota:`Compra directa ${folio}: ${l.cantidad} ${ins.unidad_base||""} de ${ins.nombre}`});
       aInv++;
     }
   });
@@ -165,7 +184,7 @@ const results=[];
 const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")+n+(c?"":`  [${JSON.stringify(e)}]`));};
 
 (async()=>{
-  console.log("\n== La compra directa como ticket completo (v7.42) ==");
+  console.log("\n== La compra directa por insumo y en unidad base (v7.43) ==");
   const html=fs.readFileSync("/home/user/fittaste/index.html","utf8");
   const browser=await chromium.launch({executablePath:process.env.E2E_CHROME||"/opt/pw-browsers/chromium",headless:true});
   const page=await(await browser.newContext()).newPage();
@@ -208,86 +227,146 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
   await page.waitForTimeout(600);
 
   const btnGuardar=()=>page.getByRole("button",{name:/Comprar e ingresar a inventario/});
-  const btnAgregar=()=>page.getByRole("button",{name:"+ Agregar artículo al ticket"});
+  const btnAgregar=()=>page.getByRole("button",{name:"+ Agregar al ticket"});
+  const nums=()=>page.locator('input[type="number"]');
 
   check("1. el botón dice lo que de verdad hace",await btnGuardar().count()>0);
   check("2. con el ticket vacío no se puede guardar",await btnGuardar().isDisabled());
 
-  // Agregar una línea al ticket: artículo, cantidad, costo.
-  const agregarLinea=async(nombre,cant,costo)=>{
-    await page.getByPlaceholder("Escribe para buscar el artículo…").fill(nombre);
+  // El proveedor ya NO se autocompleta desde el artículo: en una compra de
+  // emergencia la tienda es la que esté abierta, no la del catálogo. Hay que
+  // elegirla a mano, a propósito.
+  await page.locator("select").first().selectOption({label:"Proveedor Tortilla"});
+  await page.waitForTimeout(300);
+
+  const elegirInsumo=async(nombre)=>{
+    await page.getByPlaceholder("Escribe para buscar el insumo…").fill(nombre);
     await page.waitForTimeout(400);
     await page.getByRole("button",{name:new RegExp("^"+nombre)}).first().click();
     await page.waitForTimeout(300);
-    const nums=page.locator('input[type="number"]');
-    await nums.nth(0).fill(String(cant));
-    if(costo!==undefined)await nums.nth(1).fill(String(costo));
-    await page.waitForTimeout(250);
-    await btnAgregar().click();
-    await page.waitForTimeout(350);
   };
 
-  await page.getByPlaceholder("Escribe para buscar el artículo…").fill("TORTILLA DE NOPAL");
-  await page.waitForTimeout(400);
-  await page.getByRole("button",{name:/^TORTILLA DE NOPAL/}).first().click();
-  await page.waitForTimeout(300);
-  check("3. al elegir el artículo se precarga el costo del catálogo ($53)",
-        (await page.locator('input[type="number"]').nth(1).inputValue())==="53",
-        await page.locator('input[type="number"]').nth(1).inputValue());
+  // El buscador es de INSUMOS, no de presentaciones. Las dos presentaciones
+  // contradictorias del pavo (250 g y 1000 g) no deben ser elegibles.
+  await page.getByPlaceholder("Escribe para buscar el insumo…").fill("PECHUGA");
+  await page.waitForTimeout(450);
+  const opciones=await page.getByRole("button",{name:/PECHUGA|JAMON/}).allInnerTexts();
+  check("3. el buscador ofrece el INSUMO, no sus presentaciones",
+        opciones.length===1&&/PECHUGA PAVO/.test(opciones[0])&&!opciones.join(" ").includes("JAMON"),
+        opciones);
+  check("4. y dice en qué unidad se va a capturar",/\bg\b/.test(opciones.join(" ")),opciones);
 
-  // ---- La guarda de magnitud de v7.38, antes de agregar nada ----
-  await page.locator('input[type="number"]').nth(0).fill("13000");
-  await page.waitForTimeout(500);
+  await page.getByRole("button",{name:/^PECHUGA PAVO/}).first().click();
+  await page.waitForTimeout(350);
   let cuerpo=await page.locator("body").innerText();
-  check("4. una cantidad mil veces mayor avisa, en unidad base",
-        /veces lo que hay en inventario/.test(cuerpo),(cuerpo.match(/.{0,70}veces lo que hay.{0,40}/)||[])[0]);
-  check("5. y dice cuánto ENTRARÍA de verdad, no lo tecleado",
-        /Entrar[íi]an 100,100 pz/.test(cuerpo),(cuerpo.match(/.{0,50}Entrar.{0,40}/)||[])[0]);
-  await page.locator('input[type="number"]').nth(0).fill("13");
-  await page.waitForTimeout(400);
-  check("6. la cantidad normal no dispara nada",
-        !/veces lo que hay en inventario/.test(await page.locator("body").innerText()));
+  check("5. al elegirlo, la pantalla dice que se captura en gramos",
+        /se captura en/.test(cuerpo)&&/PECHUGA PAVO/.test(cuerpo));
+  check("6. no se precarga ningún costo de presentación",
+        (await nums().nth(1).inputValue())==="",await nums().nth(1).inputValue());
 
+  // El caso que pidió dirección: 2 paquetes de 500 g, $180. No existe una
+  // presentación de 500 g y no hace falta.
+  await nums().nth(0).fill("1000");
+  await nums().nth(1).fill("180");
+  await page.waitForTimeout(450);
+  cuerpo=await page.locator("body").innerText();
+  check("7. deriva y enseña el costo unitario ($180 ÷ 1,000 g = $0.18/g)",
+        /\$0\.18 por g/.test(cuerpo),(cuerpo.match(/.{0,40}por g.{0,30}/)||[])[0]);
+  check("8. y lo compara contra el promedio actual",
+        /promedio actual \$0\.18/.test(cuerpo),(cuerpo.match(/.{0,30}promedio actual.{0,20}/)||[])[0]);
+  check("9. con el precio en su rango, no avisa nada",
+        !/veces más caro|veces más barato/.test(cuerpo));
+  check("9b. las instrucciones de llenado están en la pantalla",
+        /Cómo se llena/.test(cuerpo)&&/No el número de paquetes/i.test(cuerpo));
+  check("9c. con el ejemplo de los 2 paquetes de 500 g",
+        /2 paquetes de 500 g/.test(cuerpo)&&/PECHUGA PAVO · Cuánto entra: 1000/.test(cuerpo),
+        (cuerpo.match(/.{0,40}Cuánto entra: 1000.{0,30}/)||[])[0]);
+  check("9d. y la pista de la unidad del insumo elegido",
+        /2 paquetes de 500 g se escriben 1000, no 2/.test(cuerpo));
+
+  // La alerta tiene DOS niveles, porque comprar de emergencia en la tienda de
+  // la esquina sí sale más caro que el mayoreo. 2.5× es caro pero puede ser
+  // real; 1,000× es la unidad equivocada.
+  await nums().nth(1).fill("450");          // 450 / 1000 g = $0.45/g = 2.5× el promedio
+  await page.waitForTimeout(450);
+  cuerpo=await page.locator("body").innerText();
+  check("9e. 2.5× el promedio avisa, pero como 'revísalo', no como error",
+        /2\.5 veces más caro/.test(cuerpo)&&/Puede ser normal si lo compraste de emergencia/.test(cuerpo),
+        (cuerpo.match(/.{0,50}veces más caro.{0,70}/)||[])[0]);
+  check("9f. y ese aviso NO lleva el símbolo de alerta grave",
+        !/⚠/.test(cuerpo));
+  await nums().nth(1).fill("180");
+  await page.waitForTimeout(400);
+
+  // La guarda de precio: teclear 1 en vez de 1000 deja la cantidad con cara
+  // inocente, pero el unitario se dispara. Ése es el error propio de esta
+  // pantalla y es lo que tiene que saltar.
+  await nums().nth(0).fill("1");
+  await page.waitForTimeout(450);
+  cuerpo=await page.locator("body").innerText();
+  check("10. si la cantidad va en la unidad equivocada, el PRECIO lo delata",
+        /veces más caro/.test(cuerpo),(cuerpo.match(/.{0,90}veces más caro.{0,40}/)||[])[0]);
+  check("11. y ahí sí es alerta grave, que nombra la unidad y la cantidad",
+        /⚠/.test(cuerpo)&&/casi siempre significa que la cantidad va en otra unidad/.test(cuerpo)
+        &&/¿Son de verdad 1 g\?/.test(cuerpo),
+        (cuerpo.match(/.{0,60}Son de verdad.{0,20}/)||[])[0]);
+
+  // La guarda de magnitud de v7.38 sigue viva, sobre la cantidad.
+  await nums().nth(0).fill("500000");
+  await nums().nth(1).fill("90000");
+  await page.waitForTimeout(450);
+  cuerpo=await page.locator("body").innerText();
+  check("12. una cantidad desproporcionada también avisa",
+        /veces lo que hay en inventario/.test(cuerpo),(cuerpo.match(/.{0,70}veces lo que hay.{0,40}/)||[])[0]);
+
+  await nums().nth(0).fill("1000");
+  await nums().nth(1).fill("180");
+  await page.waitForTimeout(400);
   await btnAgregar().click();
   await page.waitForTimeout(400);
   cuerpo=await page.locator("body").innerText();
-  check("7. la línea agregada se ve en el ticket con su subtotal (13 × $53 = $689)",
-        /\$689\.00/.test(cuerpo),(cuerpo.match(/.{0,40}689.{0,20}/)||[])[0]);
-  check("8. y marcada como que va a INVENTARIO",/a inventario/.test(cuerpo));
+  check("13. la línea entra al ticket con su cantidad en unidad base",
+        /1,000 g/.test(cuerpo),(cuerpo.match(/.{0,30}1,000 g.{0,20}/)||[])[0]);
+  check("14. con su total y su unitario derivado",
+        /\$180\.00/.test(cuerpo)&&/\$0\.18\/g/.test(cuerpo));
+  check("15. y marcada como que va a INVENTARIO",/a inventario/.test(cuerpo));
 
-  // Segunda línea, esta vez un artículo de gasto. El mismo ticket.
-  await agregarLinea("JABON ROMA",2,74);
+  // Segunda línea, un gasto. Mismo ticket.
+  await elegirInsumo("JABON ROMA");
+  await nums().nth(0).fill("2");
+  await nums().nth(1).fill("74");
+  await page.waitForTimeout(350);
+  await btnAgregar().click();
+  await page.waitForTimeout(400);
   cuerpo=await page.locator("body").innerText();
-  check("9. el ticket admite una segunda línea",
-        (cuerpo.match(/a inventario|a gasto/g)||[]).length>=2,
-        (cuerpo.match(/a inventario|a gasto/g)||[]));
-  check("10. y el jabón se marca como GASTO, no como inventario",/a gasto/.test(cuerpo));
-  check("11. el total del ticket suma las dos líneas (689 + 148 = $837)",
-        /\$837\.00/.test(cuerpo),(cuerpo.match(/.{0,30}837.{0,20}/)||[])[0]);
+  check("16. el ticket admite una segunda línea",
+        (cuerpo.match(/a inventario|a gasto/g)||[]).length>=2,(cuerpo.match(/a inventario|a gasto/g)||[]));
+  check("17. y el jabón se marca como GASTO",/a gasto/.test(cuerpo));
+  check("18. el total del ticket suma las dos líneas (180 + 74 = $254)",
+        /\$254\.00/.test(cuerpo),(cuerpo.match(/.{0,30}254.{0,20}/)||[])[0]);
 
   // ---------- La base rechaza ----------
   modoRPC="rechaza";
   await btnGuardar().click();
   await page.waitForTimeout(1200);
   cuerpo=await page.locator("body").innerText();
-  check("12. el rechazo trae el motivo real que mandó la base",
+  check("19. el rechazo trae el motivo real que mandó la base",
         /Cantidad invalida/.test(cuerpo),(cuerpo.match(/.{0,60}invalida.{0,40}/)||[])[0]);
-  check("13. y dice explícitamente que no se guardó NADA",
+  check("20. y dice explícitamente que no se guardó NADA",
         /No se registró nada/.test(cuerpo)&&/no se guardó nada a medias/.test(cuerpo));
-  check("14. en efecto, no se escribió nada",
+  check("21. en efecto, no se escribió nada",
         DB.compras_directas.length===0&&DB.pedidos.length===0&&DB.recepciones.length===0,
         {cd:DB.compras_directas.length,p:DB.pedidos.length,r:DB.recepciones.length});
-  check("15. y las líneas capturadas NO se pierden",
-        /\$837\.00/.test(cuerpo));
+  check("22. y las líneas capturadas NO se pierden",/\$254\.00/.test(cuerpo));
 
   // ---------- Se cae la red ----------
   modoRPC="red";
   await btnGuardar().click();
   await page.waitForTimeout(1200);
   cuerpo=await page.locator("body").innerText();
-  check("16. un fallo de red se distingue de un rechazo de la base",
+  check("23. un fallo de red se distingue de un rechazo de la base",
         /conexi[óo]n/i.test(cuerpo),(cuerpo.match(/.{0,70}conexi.{0,40}/)||[])[0]);
-  check("17. y tampoco guardó nada",DB.compras_directas.length===0);
+  check("24. y tampoco guardó nada",DB.compras_directas.length===0);
 
   // ---------- El camino bueno ----------
   modoRPC="ok";
@@ -295,67 +374,84 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
   await page.waitForTimeout(1800);
   cuerpo=await page.locator("body").innerText();
 
-  check("18. se manda UNA sola llamada con las dos líneas",
+  check("25. se manda UNA sola llamada con las dos líneas",
         ultimoPayload&&ultimoPayload.p_lineas&&ultimoPayload.p_lineas.length===2,
         ultimoPayload&&ultimoPayload.p_lineas);
-  check("19. con la sucursal resuelta por la app, no por cocina",
-        ultimoPayload&&ultimoPayload.p_sucursal_id==="suc-1",ultimoPayload&&ultimoPayload.p_sucursal_id);
-  check("20. las dos líneas quedan bajo UN solo folio",
+  check("26. cada línea viaja como insumo + cantidad + costo TOTAL",
+        ultimoPayload.p_lineas.every(l=>l.insumo_id&&l.cantidad>0&&l.costo_total>0
+          &&!("catalogo_id" in l)&&!("costo_unitario" in l)),
+        ultimoPayload.p_lineas);
+  check("27. con la sucursal resuelta por la app, no por cocina",
+        ultimoPayload.p_sucursal_id==="suc-1",ultimoPayload.p_sucursal_id);
+  check("28. las dos líneas quedan bajo UN solo folio",
         DB.compras_directas.length===2&&
         DB.compras_directas[0].folio===DB.compras_directas[1].folio&&
         /^CD-\d{8}-001$/.test(DB.compras_directas[0].folio),
         DB.compras_directas.map(c=>c.folio));
-  check("21. el folio se muestra en pantalla al confirmar",
+  check("29. el folio se muestra en pantalla al confirmar",
         new RegExp(DB.compras_directas[0].folio).test(cuerpo),
         (cuerpo.match(/.{0,40}CD-\d{8}.{0,30}/)||[])[0]);
-  check("22. y dice que ya quedó recibida, que no hay que recibirla aparte",
-        /recibida/.test(cuerpo));
+  check("30. y dice que ya quedó recibida, que no hay que recibirla aparte",/recibida/.test(cuerpo));
 
   const ped=DB.pedidos[0]||{};
-  check("23. nace un pedido ya CERRADO, con el folio como número",
+  check("31. nace un pedido ya CERRADO, con el folio como número",
         ped.estatus==="cerrado"&&ped.numero_pedido===DB.compras_directas[0].folio,
         {e:ped.estatus,n:ped.numero_pedido});
-  check("24. su bloque de proveedor nace RECIBIDO COMPLETO",
+  check("32. su bloque de proveedor nace RECIBIDO COMPLETO",
         (DB.pedido_proveedor_estatus[0]||{}).estatus==="recibido_completo",
         (DB.pedido_proveedor_estatus[0]||{}).estatus);
-  check("25. y existe la recepción, completa, con sus dos líneas",
+  check("33. y existe la recepción, completa, con sus dos líneas",
         (DB.recepciones[0]||{}).estatus_general==="completo"&&DB.recepcion_detalle.length===2,
         {r:(DB.recepciones[0]||{}).estatus_general,rd:DB.recepcion_detalle.length});
 
-  // 13 kg × contenido 7.7 = 100.1 piezas, a 53/7.7 = $6.883 por pieza.
-  const inv=DB.inventario_sucursal.find(i=>i.insumo_id==="ins-nopal");
-  check("26. lo inventariable entra convertido a unidad base (100 + 13 × 7.7 = 200.1 pz)",
-        inv&&Math.abs(parseFloat(inv.existencia)-200.1)<0.05,inv&&inv.existencia);
-  check("27. con el costo por pieza, no por kilo ($53 / 7.7 = $6.88)",
-        inv&&Math.abs(parseFloat(inv.costo_promedio)-6.8831)<0.01,inv&&inv.costo_promedio);
-  check("28. el kárdex registra la entrada",
-        DB.movimientos_sucursal.some(m=>m.tipo==="entrada_compra_directa"),
-        DB.movimientos_sucursal.map(m=>m.tipo));
-  check("29. y el movimiento queda LIGADO a la compra, no sólo por la nota",
-        DB.movimientos_sucursal.every(m=>m.tipo!=="entrada_compra_directa"||!!m.compra_directa_id),
-        DB.movimientos_sucursal.map(m=>m.compra_directa_id));
+  const pdPavo=DB.pedido_detalle.find(d=>d.insumo_id==="ins-pavo")||{};
+  check("34. la línea NO apunta a ninguna presentación: catalogo_id va nulo",
+        pdPavo.catalogo_id===null&&pdPavo.insumo_id==="ins-pavo",
+        {c:pdPavo.catalogo_id,i:pdPavo.insumo_id});
+  check("35. cantidad y cantidad_base son lo mismo: no hubo conversión",
+        pdPavo.cantidad===1000&&pdPavo.cantidad_base===1000,
+        {c:pdPavo.cantidad,b:pdPavo.cantidad_base});
 
-  check("30. el jabón NO entró al inventario",
+  // Esto es lo que el diseño viejo habría arruinado: con la presentación de
+  // 250 g habrían entrado 250,000 g, y con la de 1000 g, 1,000,000.
+  const inv=DB.inventario_sucursal.find(i=>i.insumo_id==="ins-pavo");
+  check("36. entran exactamente 1,000 g, no 250 ni 1,000,000 (1579 + 1000 = 2579)",
+        inv&&Math.abs(parseFloat(inv.existencia)-2579)<0.001,inv&&inv.existencia);
+  check("37. y el costo promedio queda en $0.18/g",
+        inv&&Math.abs(parseFloat(inv.costo_promedio)-0.18)<0.0001,inv&&inv.costo_promedio);
+  const mv=DB.movimientos_sucursal.find(m=>m.tipo==="entrada_compra_directa")||{};
+  check("38. el kárdex registra la entrada en unidad base",
+        mv.cantidad===1000&&Math.abs(mv.costo_unitario-0.18)<1e-9,{c:mv.cantidad,cu:mv.costo_unitario});
+  check("39. y el movimiento queda LIGADO a la compra, no sólo por la nota",
+        !!mv.compra_directa_id,mv.compra_directa_id);
+
+  check("40. el jabón NO entró al inventario",
         !DB.inventario_sucursal.some(i=>i.insumo_id==="ins-jabon"),
         DB.inventario_sucursal.map(i=>i.insumo_id));
-  check("31. se registró como gasto, con su categoría",
-        DB.gastos_operativos.length===1&&DB.gastos_operativos[0].categoria==="Limpieza",
-        DB.gastos_operativos.map(g=>g.categoria));
-  check("32. y el gasto hereda el método de pago real, no uno fijo",
+  check("41. se registró como gasto, con su categoría y su total",
+        DB.gastos_operativos.length===1&&DB.gastos_operativos[0].categoria==="Limpieza"
+        &&DB.gastos_operativos[0].monto===74,
+        DB.gastos_operativos);
+  check("42. y el gasto hereda el método de pago real, no uno fijo",
         DB.gastos_operativos[0].metodo_pago===ultimoPayload.p_metodo_pago,
         {g:DB.gastos_operativos[0].metodo_pago,p:ultimoPayload.p_metodo_pago});
-  check("33. sólo un movimiento de kárdex: uno por línea inventariable, ninguno por la de gasto",
+  check("43. sólo un movimiento de kárdex: uno por línea inventariable, ninguno por la de gasto",
         DB.movimientos_sucursal.filter(m=>m.tipo==="entrada_compra_directa").length===1,
         DB.movimientos_sucursal.filter(m=>m.tipo==="entrada_compra_directa").length);
 
-  check("34. el ticket se vacía tras guardar, para que no se capture doble",
+  check("44. el ticket se vacía tras guardar, para que no se capture doble",
         await btnGuardar().isDisabled());
-  check("35. nada de esto pasó por un alert",dialogos.length===0,dialogos);
+  check("45. nada de esto pasó por un alert",dialogos.length===0,dialogos);
 
-  // El historial de abajo agrupa por folio: un renglón por ticket, no dos.
   cuerpo=await page.locator("body").innerText();
-  check("36. el historial muestra el ticket con sus dos artículos en UN renglón",
-        /TORTILLA DE NOPAL/.test(cuerpo)&&/JABON ROMA/.test(cuerpo)&&/\$837\.00/.test(cuerpo));
+  check("46. el historial muestra el ticket con sus dos insumos en UN renglón",
+        /PECHUGA PAVO/.test(cuerpo)&&/JABON ROMA/.test(cuerpo)&&/\$254\.00/.test(cuerpo));
+
+  // Una preparación no se compra: se produce en cocina.
+  await page.getByPlaceholder("Escribe para buscar el insumo…").fill("SALSA VERDE");
+  await page.waitForTimeout(450);
+  check("47. las preparaciones no aparecen en el buscador",
+        await page.getByRole("button",{name:/^SALSA VERDE CASA/}).count()===0);
 
   await browser.close();
   const fails=results.filter(r=>!r.ok);

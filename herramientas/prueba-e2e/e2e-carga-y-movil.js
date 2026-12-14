@@ -33,7 +33,13 @@ const DB={
   sucursales:[{id:"suc-1",nombre:"Roma",activa:true}],
   proveedores:[{id:"prov-1",nombre:"Walmart",tipo_flujo_id:"tf-m",activo:true},
                {id:"prov-2",nombre:"Botello",tipo_flujo_id:"tf-m",activo:true}],
-  insumos:[{id:"i-jit",nombre:"JITOMATE",unidad_base:"g",tipo_control:"inventariable",activo:true,preparacion_id:null}],
+  // v7.43: el buscador de compras directas recorre INSUMOS, no presentaciones,
+  // así que los nombres que prueban acentos y prefijos viven aquí.
+  insumos:[
+    {id:"i-jit", nombre:"JITOMATE SALADET", unidad_base:"g", tipo_control:"inventariable",activo:true,preparacion_id:null},
+    {id:"i-plat",nombre:"PLÁTANO MACHO",    unidad_base:"g", tipo_control:"inventariable",activo:true,preparacion_id:null},
+    {id:"i-serv",nombre:"SERVILLETA BLANCA",unidad_base:"pz",tipo_control:"gasto",categoria_gasto:"Limpieza",activo:true,preparacion_id:null},
+  ],
   // Tres artículos cuyos nombres prueban el buscador: acentos, prefijo y
   // coincidencia a media palabra.
   catalogo:[
@@ -188,8 +194,8 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
   await page.getByRole("button",{name:"Compras directas",exact:true}).click();
   await page.waitForTimeout(600);
 
-  const caja=page.getByPlaceholder(/Escribe para buscar el artículo/);
-  check("15. el artículo se busca escribiendo, ya no es lista desplegable",
+  const caja=page.getByPlaceholder(/Escribe para buscar el insumo/);
+  check("15. el insumo se busca escribiendo, ya no es lista desplegable",
         await caja.count()>0);
 
   // Ignora acentos, como el buscador del inventario.
@@ -207,11 +213,21 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
   await page.getByRole("button",{name:/JITOMATE SALADET/}).first().click();
   await page.waitForTimeout(350);
   const txtForm=await page.locator("body").innerText();
-  check("18. al elegirlo confirma cuál quedó seleccionado",
-        /Seleccionado:\s*JITOMATE SALADET/.test(txtForm),txtForm.slice(0,300));
-  // Elegir el artículo trae su costo de referencia: es lo que ahorra teclear.
+  check("18. al elegirlo confirma cuál quedó seleccionado y en qué unidad",
+        /Seleccionado:\s*JITOMATE SALADET/.test(txtForm)&&/se captura en/.test(txtForm),
+        txtForm.slice(0,300));
+  // v7.43: el costo ya NO se precarga. Lo que se teclea es el total del
+  // ticket, no un costo de referencia por unidad; precargar un número ahí
+  // invitaría a dejarlo tal cual y registrar un total falso.
   const costo=await page.locator('input[type=number]').nth(1).inputValue().catch(()=>null);
-  check("19. y trae el costo de referencia del artículo ($20)",costo==="20",costo);
+  check("19. y NO precarga ningún costo: el total lo pone quien compró",costo==="",costo);
+  check("20. la pantalla trae las instrucciones de llenado, no un manual aparte",
+        /Cómo se llena/.test(txtForm)&&/no el número de paquetes/i.test(txtForm));
+  check("21. con un ejemplo concreto de 2 paquetes de 500 g",
+        /2 paquetes de 500 g/.test(txtForm)&&/1000/.test(txtForm),
+        (txtForm.match(/.{0,60}500 g.{0,60}/)||[])[0]);
+  check("22. y la pista se adapta a la unidad del insumo elegido (gramos)",
+        /se escriben 1000, no 2/.test(txtForm),(txtForm.match(/.{0,70}se escriben.{0,30}/)||[])[0]);
 
   await browser.close();
   const ok=results.filter(r=>r.ok).length;
