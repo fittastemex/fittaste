@@ -44,6 +44,10 @@
 const fs=require("fs");
 const {chromium}=require("playwright");
 
+// El CHECK real de pedido_detalle.capturado_por. NO son roles de usuario: son
+// el canal por donde entro el precio. La v8.5 nacio de meterle el rol aqui.
+const CAPTURADO_POR_VALIDOS=["proveedor","compras","sistema","sucursal","direccion"];
+
 let genN=0;
 // Lo que el servidor falso debe hacer con la próxima llamada al RPC.
 let modoRPC="ok"; // "ok" | "rechaza" | "red"
@@ -144,9 +148,14 @@ function rpcCompraDirecta(p){
     // ése es el punto entero de la v8.3.
     const cunit=Math.round((ctotal/l.cantidad)*1e6)/1e6;
 
+    // 'sucursal' fijo: el canal, no el rol de la sesion. Si alguien vuelve a
+    // poner aqui p_registrado_por, esto truena igual que la base.
+    const capturado="sucursal";
+    if(!CAPTURADO_POR_VALIDOS.includes(capturado))
+      throw new Error('new row for relation "pedido_detalle" violates check constraint "pedido_detalle_capturado_por_check"');
     const pd={id:"pd-"+(++genN),pedido_id:ped.id,catalogo_id:null,insumo_id:ins.id,
       proveedor_id:p.p_proveedor_id,cantidad:l.cantidad,cantidad_base:l.cantidad,
-      costo_referencia:cunit,costo_real:cunit};
+      costo_referencia:cunit,costo_real:cunit,capturado_por:capturado};
     DB.pedido_detalle.push(pd);
     DB.recepcion_detalle.push({id:"rd-"+(++genN),recepcion_id:rec.id,pedido_detalle_id:pd.id,
       cantidad_pedida:l.cantidad,cantidad_recibida:l.cantidad,estatus_linea:"completo"});
@@ -217,8 +226,11 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
 
   await page.goto("http://fittaste.local/index.html");
   await page.getByText("Selecciona tu rol").waitFor({timeout:20000});
-  await page.getByText("Crea pedidos").first().click();
-  await page.locator("input[type=password]").fill("roma2026");
+  // v8.5: entra como ADMIN a proposito. Antes entraba como "sucursal", que por
+  // casualidad SI esta en el CHECK de capturado_por, y por eso la prueba no
+  // cazo que la funcion mandaba el rol a ese campo. Con admin revienta.
+  await page.getByText("Acceso total").first().click();
+  await page.locator("input[type=password]").fill("fittaste2026");
   await page.getByRole("button",{name:"Ingresar"}).click();
   await page.getByText("Fit Taste Roma").waitFor({timeout:20000});
 
@@ -383,6 +395,14 @@ const check=(n,c,e)=>{results.push({n,ok:!!c});console.log((c?"  ✓ ":"  ✗ ")
         ultimoPayload.p_lineas);
   check("27. con la sucursal resuelta por la app, no por cocina",
         ultimoPayload.p_sucursal_id==="suc-1",ultimoPayload.p_sucursal_id);
+  check("27b. y el rol de la sesion viaja como registrado_por (aqui, admin)",
+        ultimoPayload.p_registrado_por==="admin",ultimoPayload.p_registrado_por);
+  check("27c. pero capturado_por es el CANAL, no el rol: siempre 'sucursal'",
+        DB.pedido_detalle.every(d=>d.capturado_por==="sucursal"),
+        DB.pedido_detalle.map(d=>d.capturado_por));
+  check("27d. y ese canal es uno de los que admite el CHECK de la base",
+        DB.pedido_detalle.every(d=>CAPTURADO_POR_VALIDOS.includes(d.capturado_por)),
+        CAPTURADO_POR_VALIDOS);
   check("28. las dos líneas quedan bajo UN solo folio",
         DB.compras_directas.length===2&&
         DB.compras_directas[0].folio===DB.compras_directas[1].folio&&
