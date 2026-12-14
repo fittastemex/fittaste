@@ -36,7 +36,7 @@ if(_envParam&&ENTORNOS[_envParam]){try{localStorage.setItem("ft_env",_envParam);
 let ENV_ID="prod";try{if(ENTORNOS[localStorage.getItem("ft_env")])ENV_ID=localStorage.getItem("ft_env");}catch(e){}
 const SB=ENTORNOS[ENV_ID].url;
 const KEY=ENTORNOS[ENV_ID].key;
-const V="7.40";
+const V="7.43";
 const H={apikey:KEY,Authorization:`Bearer ${KEY}`,"Content-Type":"application/json"};
 
 // Pagina de 1000 en 1000: PostgREST devuelve máx. 1000 filas por petición, y
@@ -1508,7 +1508,7 @@ function SemaforoConector({ventas}){
   </div>);
 }
 
-function DashboardView({pedidos,catalogo,proveedores,pedidoDetalle,inventario,comprasDirectas,gastosOp,ventas}){
+function DashboardView({pedidos,catalogo,proveedores,pedidoDetalle,inventario,comprasDirectas,gastosOp,ventas,insumos}){
   const [mesOffset,setMesOffset]=useState(0);
   const now=new Date();
   const mesActual=new Date(now.getFullYear(),now.getMonth()-mesOffset,1);
@@ -1639,7 +1639,7 @@ function DashboardView({pedidos,catalogo,proveedores,pedidoDetalle,inventario,co
         <h3 className="text-sm font-bold text-gray-700 mb-3">Compras directas — <span className="capitalize">{mesNombre}</span></h3>
         {(()=>{const cdMes=(comprasDirectas||[]).filter(c=>{const f=c.fecha||c.created_at?.split("T")[0];return f>=mesInicio&&f<=mesFin;});const totalCD=cdMes.reduce((s,c)=>s+parseFloat(c.costo_total||0),0);return cdMes.length===0?<p className="text-sm text-gray-400">Sin compras directas este mes</p>:<div>
           <div className="flex justify-between mb-3"><span className="text-sm text-gray-600">{cdMes.length} compras</span><span className="font-bold" style={{color:"#e2a52a"}}>{fmt(totalCD)}</span></div>
-          <div className="space-y-1">{cdMes.slice(0,8).map(c=>{const cat=catalogo.find(x=>x.id===c.catalogo_id)||{};const prov=proveedores.find(x=>x.id===c.proveedor_id)||{};return(<div key={c.id} className="flex justify-between text-sm py-1 border-b border-gray-50"><div><span className="text-gray-800">{cat.articulo||"?"}</span><span className="text-gray-400 text-xs ml-2">{prov.nombre||""}</span></div><span className="font-semibold text-gray-700">{fmt(c.costo_total)}</span></div>);})}</div>
+          <div className="space-y-1">{cdMes.slice(0,8).map(c=>{const nom=c.insumo_id?((insumos||[]).find(x=>x.id===c.insumo_id)||{}).nombre:(catalogo.find(x=>x.id===c.catalogo_id)||{}).articulo;const prov=proveedores.find(x=>x.id===c.proveedor_id)||{};return(<div key={c.id} className="flex justify-between text-sm py-1 border-b border-gray-50"><div><span className="text-gray-800">{nom||"?"}</span><span className="text-gray-400 text-xs ml-2">{prov.nombre||""}</span></div><span className="font-semibold text-gray-700">{fmt(c.costo_total)}</span></div>);})}</div>
         </div>;})()}
       </div>
       <div className="bg-white border border-gray-200 rounded-xl p-4">
@@ -2381,123 +2381,281 @@ function RecepcionView({pedidos,pedidoDetalle,proveedores,provEstatus,catalogo,r
 }
 
 // ======================== COMPRAS DIRECTAS (Sucursal) ========================
-function ComprasDirectasView({comprasDirectas,setComprasDirectas,catalogo,proveedores,onEntrada,invSucursal,insumos}){
-  const [form,setForm]=useState({catalogo_id:"",proveedor_id:"",cantidad:0,costo_unitario:0,metodo_pago:"efectivo",nota:""});
+// v7.43 — La compra directa se captura por INSUMO y en unidad base.
+//
+// Cocina va de emergencia a la tienda que esté abierta y trae lo que haya en
+// el estante. "Compré 2 paquetes de 500 g de pechuga de pavo, $180" no cabe en
+// ninguna presentación del catálogo: existe la de 250 g de SUMESA y la de
+// 1,000 g de Juan Carlos, ninguna de 500.
+//
+// Antes se elegía presentación, y su `contenido` convertía la cantidad. Ocho
+// insumos tienen presentaciones de proveedores distintos con contenidos
+// distintos (pechuga 250 vs 1000, mantequilla 90 vs 1000, claras 1000 vs
+// 3800…), así que tocar la equivocada metía 4× de más. Es el mismo mecanismo
+// del inventario fantasma de octubre.
+//
+// Avisar del desajuste habría sido un parche que alguien tiene que leer. Aquí
+// no hay presentación que elegir, así que no hay conversión que fallar.
+//
+// Se captura lo que de verdad se sabe al volver de la tienda:
+//   proveedor · insumo · cuánto entra en su unidad base · cuánto costó en total
+// El unitario lo deriva el sistema ($180 ÷ 1,000 g = $0.18/g) y lo enseña,
+// porque pedirle a cocina que divida es pedirle que se equivoque.
+function ComprasDirectasView({comprasDirectas,setComprasDirectas,catalogo,proveedores,invSucursal,insumos,onRegistrar}){
+  const [cab,setCab]=useState({proveedor_id:"",metodo_pago:"efectivo",nota:""});
+  const [lineas,setLineas]=useState([]);
+  const [nueva,setNueva]=useState({insumo_id:"",cantidad:0,costo_total:0});
   const [saving,setSaving]=useState(false);
-  const [filter,setFilter]=useState("");
-  // v7.31: BuscadorIngrediente guarda su propio texto. Al limpiar el formulario
-  // hay que remontarlo o se queda con el último artículo escrito; este contador
-  // es su `key` y sólo cambia al guardar, no en cada selección.
+  const [msg,setMsg]=useState(null);
+  // BuscadorIngrediente guarda su propio texto. Al agregar una línea hay que
+  // remontarlo o se queda con el último insumo escrito; este contador es su
+  // `key` y sólo cambia al agregar.
   const [nBusq,setNBusq]=useState(0);
 
-  const total=form.cantidad*form.costo_unitario;
-  const recientes=comprasDirectas.slice().sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,20);
-  const totalMes=(()=>{const hoy=new Date();const mesInicio=new Date(hoy.getFullYear(),hoy.getMonth(),1).toISOString().split("T")[0];return comprasDirectas.filter(c=>(c.fecha||c.created_at?.split("T")[0])>=mesInicio).reduce((s,c)=>s+parseFloat(c.costo_total||0),0);})();
+  const insDe=(id)=>(insumos||[]).find(x=>x.id===id)||null;
+  const uB=(ins)=>ins?.unidad_base||"";
+  const esGasto=(ins)=>ins?.tipo_control==="gasto";
+  const promedioDe=(ins)=>{const v=(invSucursal||[]).find(x=>x.insumo_id===ins?.id);
+    return v?parseFloat(v.costo_promedio)||0:0;};
 
-  const handleSave=async()=>{
-    if(!form.catalogo_id||!form.proveedor_id||form.cantidad<=0||form.costo_unitario<=0){alert("Completa todos los campos");return;}
-    setSaving(true);
-    const costoTotal=Math.round(form.cantidad*form.costo_unitario*100)/100;
-    // v7.35 — Antes esto usaba sbPost, que escribe el motivo real en la consola
-    // del navegador y devuelve null. En pantalla sólo salía "Error al
-    // registrar". Nadie en una cocina tiene la consola abierta, así que el
-    // motivo se perdía: cocina reportaba "no me deja guardar" y desde fuera era
-    // indistinguible de un problema de red, de un dato faltante o de la base.
-    // Es el mismo patrón del PATCH que falló en silencio desde v7.23.
-    const r=await sbPostE("compras_directas",{catalogo_id:form.catalogo_id,proveedor_id:form.proveedor_id,cantidad:form.cantidad,costo_unitario:form.costo_unitario,costo_total:costoTotal,metodo_pago:form.metodo_pago,fecha:new Date().toISOString().split("T")[0],registrado_por:"sucursal",nota:form.nota||null});
-    const res=r.data;
-    if(res&&res[0]){
-      setComprasDirectas([res[0],...comprasDirectas]);
-      // La compra YA quedó guardada. Si la entrada al inventario truena, el
-      // botón se quedaba en "Guardando..." para siempre y parecía que nada se
-      // había registrado — cuando en realidad sí. Hay que decir exactamente eso.
-      try{
-        // v7.0: la compra directa también entra al inventario de sucursal
-        if(onEntrada)await onEntrada(form.catalogo_id,form.cantidad,form.costo_unitario);
-        // v7.39: el pasivo ya no se genera aquí. El ciclo de esta app termina en
-        // "se recibe"; quién nos cobra y cuándo se paga vive en Tesorería, que
-        // lee la compra desde esta misma base.
-        alert(form.metodo_pago==="credito"
-          ? "Compra registrada a crédito — el pago lo lleva Tesorería."
-          : "Compra registrada");
-      }catch(e){
-        alert(`La compra SÍ se registró, pero no se pudo actualizar el inventario:\n\n${String(e&&e.message||e)}\n\n`
-          +"No la vuelvas a capturar o quedará doble. Avisa a dirección.");
-      }
-      setForm({catalogo_id:"",proveedor_id:"",cantidad:0,costo_unitario:0,metodo_pago:"efectivo",nota:""});
-      setNBusq(n=>n+1);
+  // La pista cambia con la unidad del insumo, porque el error que hay que
+  // evitar también cambia: en gramos se teclean paquetes, en piezas no.
+  const PISTAS={
+    g:  "Suma lo que traes en gramos. 2 paquetes de 500 g se escriben 1000, no 2.",
+    ml: "Suma lo que traes en mililitros. 3 botellas de 1 litro se escriben 3000, no 3.",
+    kg: "Escríbelo en kilos. 2 bolsas de 2.5 kg se escriben 5, no 2.",
+    lt: "Escríbelo en litros. 4 botellas de 1.5 lt se escriben 6, no 4.",
+    pz: "Escribe cuántas piezas traes.",
+  };
+  const pistaDe=(ins)=>ins?(PISTAS[uB(ins)]||`Escribe el total en ${uB(ins)}.`):"";
+
+  // Se compra lo que se compra: insumos y gastos. Las preparaciones se
+  // producen en cocina, no se compran — la base también las rechaza.
+  const comprables=(insumos||[]).filter(i=>i.tipo_control!=="preparacion")
+    .slice().sort((a,b)=>(a.nombre||"").localeCompare(b.nombre||""));
+
+  const insNueva=insDe(nueva.insumo_id);
+  const unitNueva=(nueva.cantidad>0&&nueva.costo_total>0)?nueva.costo_total/nueva.cantidad:0;
+  const total=lineas.reduce((s,l)=>s+(Math.round(l.costo_total*100)/100),0);
+  const totalMes=(()=>{const hoy=new Date();const mesInicio=new Date(hoy.getFullYear(),hoy.getMonth(),1).toISOString().split("T")[0];
+    return comprasDirectas.filter(c=>(c.fecha||c.created_at?.split("T")[0])>=mesInicio).reduce((s,c)=>s+parseFloat(c.costo_total||0),0);})();
+
+  // Guarda de magnitud sobre la CANTIDAD, contra lo que ya hay en inventario.
+  const avisoCant=(()=>{
+    if(!insNueva||esGasto(insNueva))return null;
+    const inv=(invSucursal||[]).find(v=>v.insumo_id===insNueva.id);
+    const c=parseFloat(nueva.cantidad)||0;
+    return (inv&&c>0)?avisoMagnitud(c,inv.existencia,{unidad:uB(insNueva),refEs:"lo que hay en inventario"}):null;
+  })();
+
+  // Guarda de magnitud sobre el PRECIO, en dos niveles. Es la que caza el
+  // error propio de esta pantalla: teclear la cantidad en la unidad
+  // equivocada. Si alguien pone 1 en vez de 1000 gramos, la cantidad parece
+  // inocente pero el costo salta de $0.18/g a $180/g, y eso sí se ve.
+  //
+  // Dos niveles porque una compra de emergencia en la tienda de la esquina
+  // SÍ cuesta más que el mayoreo: el doble o el triple es caro pero normal, y
+  // un solo umbral obligaría a elegir entre no avisar nunca o avisar siempre.
+  //   · 2× a 5× (o la mitad)  → "revisa", en ámbar. Puede ser legítimo.
+  //   · más de 5× (o 1/5)     → alerta roja. Casi siempre es la unidad.
+  const avisoPrecio=(()=>{
+    if(!insNueva||esGasto(insNueva)||!(unitNueva>0))return null;
+    const prom=promedioDe(insNueva);
+    if(!(prom>0))return null;
+    const f=unitNueva/prom;
+    if(f>=0.5&&f<=2)return null;
+    const veces=(x)=>x>=10?Math.round(x).toLocaleString("es-MX"):x.toFixed(1);
+    const base=`Sale a ${fmt(unitNueva)} por ${uB(insNueva)} y el promedio actual es ${fmt(prom)}`;
+    const grave=(f>5||f<0.2);
+    const txt=f>1
+      ? `${base}: ${veces(f)} veces más caro.`
+      : `${base}: ${veces(1/f)} veces más barato.`;
+    return {grave, txt: grave
+      ? `${txt} Eso casi siempre significa que la cantidad va en otra unidad. ¿Son de verdad ${fmtCant(nueva.cantidad,uB(insNueva))}?`
+      : `${txt} Puede ser normal si lo compraste de emergencia, pero revísalo antes de agregarlo.`};
+  })();
+
+  const agregar=()=>{
+    if(!nueva.insumo_id||nueva.cantidad<=0||nueva.costo_total<=0)return;
+    setLineas([...lineas,{...nueva}]);
+    setNueva({insumo_id:"",cantidad:0,costo_total:0});
+    setNBusq(n=>n+1);setMsg(null);
+  };
+  const quitar=(i)=>setLineas(lineas.filter((_,j)=>j!==i));
+
+  const guardar=async()=>{
+    if(!cab.proveedor_id||lineas.length===0)return;
+    setSaving(true);setMsg(null);
+    const r=await onRegistrar({
+      proveedor_id:cab.proveedor_id,metodo_pago:cab.metodo_pago,nota:cab.nota||null,
+      lineas:lineas.map(l=>({insumo_id:l.insumo_id,cantidad:l.cantidad,costo_total:l.costo_total})),
+    });
+    if(r&&r.ok){
+      setMsg({tipo:"ok",folio:r.folio,total:r.total,inv:r.a_inventario,gasto:r.a_gasto});
+      setLineas([]);setCab({proveedor_id:"",metodo_pago:"efectivo",nota:""});
+      setNueva({insumo_id:"",cantidad:0,costo_total:0});setNBusq(n=>n+1);
     }else{
-      const msg=r.error?.message||r.error?.hint||r.error?.details||"";
-      alert(`No se pudo registrar la compra.\n\n${msg||"La app no recibió respuesta del servidor."}\n\n`
-        +(r.status===0
-          ?"Parece un problema de conexión: revisa el internet de la sucursal y vuelve a intentar. Nada se guardó."
-          :`Código ${r.status}. Manda esta pantalla a dirección si se repite.`));
+      setMsg({tipo:"error",txt:(r&&r.error)||"No se pudo registrar la compra."});
     }
     setSaving(false);
   };
 
+  // Cómo se llama una línea guardada. Las de v8.3 en adelante traen insumo_id;
+  // las anteriores traen catalogo_id y se resuelven contra el catálogo.
+  const nombreLinea=(c)=>c.insumo_id
+    ? (insDe(c.insumo_id)?.nombre||"?")
+    : ((catalogo.find(x=>x.id===c.catalogo_id)||{}).articulo||"?");
+  const unidadLinea=(c)=>c.insumo_id
+    ? uB(insDe(c.insumo_id))
+    : ((catalogo.find(x=>x.id===c.catalogo_id)||{}).unidad_clave||"");
+
+  // El historial agrupa por folio: una fila por ticket. Las compras anteriores
+  // a la v8.2 no tienen folio y se agrupan por su propio id, así que siguen
+  // apareciendo una por una, como se capturaron.
+  const tickets=(()=>{
+    const m=new Map();
+    comprasDirectas.forEach(c=>{
+      const k=c.folio||c.id;
+      if(!m.has(k))m.set(k,{k,folio:c.folio,fecha:c.fecha||c.created_at?.split("T")[0],
+        created_at:c.created_at,proveedor_id:c.proveedor_id,metodo_pago:c.metodo_pago,lineas:[],total:0});
+      const t=m.get(k);t.lineas.push(c);t.total+=parseFloat(c.costo_total||0);
+    });
+    return [...m.values()].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).slice(0,20);
+  })();
+
   return(<div>
     <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
-      <div><h2 className="text-lg font-bold text-gray-900">Compras directas</h2><p className="text-sm text-gray-500">Registro de compras hechas directamente en sucursal</p></div>
+      <div><h2 className="text-lg font-bold text-gray-900">Compras directas</h2><p className="text-sm text-gray-500">Lo que se compra de emergencia en la sucursal. Un folio por ticket.</p></div>
       <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2 text-right"><p className="text-xs" style={{color:"#e2a52a"}}>Total este mes</p><p className="text-xl font-bold" style={{color:"#e2a52a"}}>{fmt(totalMes)}</p></div>
     </div>
 
-    <div className="bg-white border-2 border-amber-300 rounded-xl p-4 mb-4" style={{borderColor:"#e2a52a"}}>
+    {msg&&msg.tipo==="ok"&&<div className="bg-emerald-50 border-2 border-emerald-300 rounded-xl p-4 mb-4">
+      <p className="font-bold text-emerald-900">Compra registrada y recibida · {msg.folio}</p>
+      <p className="text-sm text-emerald-800 mt-1">
+        {fmt(msg.total)} — {msg.inv>0?`${msg.inv} ${msg.inv===1?"insumo entró":"insumos entraron"} al inventario`:"nada entró al inventario"}
+        {msg.gasto>0?`, ${msg.gasto} ${msg.gasto===1?"se registró":"se registraron"} como gasto`:""}.
+      </p>
+      <p className="text-xs text-emerald-700 mt-1">Ya no hay que recibirla: queda cerrada y recibida.</p>
+    </div>}
+    {msg&&msg.tipo==="error"&&<div className="bg-red-50 border-2 border-red-300 rounded-xl p-4 mb-4">
+      <p className="font-bold text-red-900">No se registró nada</p>
+      <p className="text-sm text-red-800 mt-1 whitespace-pre-wrap">{msg.txt}</p>
+      <p className="text-xs text-red-700 mt-1">Las líneas siguen capturadas. Corrige y vuelve a intentar — no se guardó nada a medias.</p>
+    </div>}
+
+    <div className="bg-white border-2 rounded-xl p-4 mb-4" style={{borderColor:"#e2a52a"}}>
       <h3 className="text-sm font-bold text-gray-700 mb-3">Nueva compra directa</h3>
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-3">
-        <div><label className="text-xs text-gray-500 block mb-1">Proveedor</label><select className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" value={form.proveedor_id} onChange={e=>setForm({...form,proveedor_id:e.target.value})}><option value="">Seleccionar...</option>{proveedores.map(p=><option key={p.id} value={p.id}>{p.nombre}</option>)}</select></div>
-        {/* v7.31: eran 269 artículos en una lista desplegable — encontrar uno
-            exigía recorrerla entera. Ahora se escribe y filtra, igual que el
-            buscador del inventario: ignora acentos y mayúsculas, y prioriza los
-            que EMPIEZAN con lo tecleado sobre los que sólo lo contienen. */}
-        <div><label className="text-xs text-gray-500 block mb-1">Artículo</label>
-          <BuscadorIngrediente key={nBusq}
-            placeholder="Escribe para buscar el artículo…"
-            opciones={catalogo.slice().sort((a,b)=>a.articulo.localeCompare(b.articulo)).map(c=>({
-              value:c.id, label:c.articulo,
-              extra:`${c.unidad_clave}${c.costo_referencia>0?" · "+fmt(c.costo_referencia):""}`,
-            }))}
-            onPick={o=>{const cat=catalogo.find(c=>c.id===o.value);
-              setForm(f=>({...f,catalogo_id:o.value,costo_unitario:cat?.costo_referencia||0,
-                proveedor_id:f.proveedor_id||cat?.proveedor_id||""}));}}/>
-          {form.catalogo_id&&(()=>{const c=catalogo.find(x=>x.id===form.catalogo_id);
-            return c?<p className="text-xs text-teal-700 mt-1">Seleccionado: <b>{c.articulo}</b> ({c.unidad_clave})</p>:null;})()}
+
+      {/* Las instrucciones viven en la pantalla, no en un manual. En cocina
+          rota la gente y el error caro —teclear paquetes en vez de gramos— se
+          comete la primera vez que alguien usa esto sin que nadie le explique. */}
+      <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4 text-xs text-gray-700 leading-relaxed">
+        <p className="font-bold text-gray-800 mb-1.5">Cómo se llena</p>
+        <ol className="list-decimal ml-4 space-y-1">
+          <li>Elige la <b>tienda donde compraste</b>, no la del catálogo. Si fuiste al súper, pon el súper.</li>
+          <li>Busca el <b>insumo</b>. No busques la marca ni el paquete: aquí no se eligen presentaciones.</li>
+          <li>En <b>cuánto entra</b> escribe el total que traes, en la unidad que te diga la pantalla.
+              <b> No el número de paquetes.</b></li>
+          <li>En <b>cuánto costó</b> escribe lo que dice el ticket por ese insumo. El precio por unidad lo saca el sistema.</li>
+        </ol>
+        <div className="mt-2 pt-2 border-t border-amber-200">
+          <p className="font-bold text-gray-800">Ejemplo</p>
+          <p>Compraste en el súper <b>2 paquetes de 500 g</b> de pechuga de pavo y pagaste <b>$180</b>:</p>
+          <p className="mt-1 font-mono text-[11px] bg-white/70 border border-amber-200 rounded px-2 py-1 inline-block">
+            Insumo: PECHUGA PAVO · Cuánto entra: <b>1000</b> (2 × 500 g) · Cuánto costó: <b>180</b>
+          </p>
+          <p className="mt-1.5 text-gray-600">No existe una presentación de 500 g, y no hace falta: siempre se captura
+            cuánto entra en la unidad del insumo.</p>
         </div>
-        {/* v7.38 — Lo que va a ENTRAR (cantidad × contenido, en unidad base)
-            contra lo que hay. Sólo cuando ya hay existencia: contra cero no
-            hay proporción que medir y el aviso saldría en cada alta nueva. */}
-        {(()=>{const cat=catalogo.find(c=>c.id===form.catalogo_id);
-          const inv=cat?(invSucursal||[]).find(v=>v.insumo_id===cat.insumo_id):null;
-          const base=(parseFloat(form.cantidad)||0)*(parseFloat(cat?.contenido)||1);
-          const uB=cat?(insumos||[]).find(x=>x.id===cat.insumo_id)?.unidad_base:"";
-          const avC=inv?avisoMagnitud(base,inv.existencia,{unidad:uB,refEs:"lo que hay en inventario"}):null;
-          return<div><label className="text-xs text-gray-500 block mb-1">Cantidad</label>
-            <input type="number" min="0" step="0.25" className={`w-full border rounded-lg px-3 py-1.5 text-sm ${avC?"border-red-400 bg-red-50":"border-gray-200"}`} value={form.cantidad||""} onChange={e=>setForm({...form,cantidad:parseFloat(e.target.value)||0})}/>
-            {avC&&<p className="mt-1 text-[11px] text-red-700 font-semibold leading-snug">Entrarían {avC}</p>}
-          </div>;})()}
       </div>
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">
-        <div><label className="text-xs text-gray-500 block mb-1">Costo unitario</label><input type="number" min="0" step="0.01" className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" value={form.costo_unitario||""} onChange={e=>setForm({...form,costo_unitario:parseFloat(e.target.value)||0})}/></div>
-        <div><label className="text-xs text-gray-500 block mb-1">Total</label><div className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm bg-gray-50 font-bold">{fmt(total)}</div></div>
-        <div><label className="text-xs text-gray-500 block mb-1">Método de pago</label><select className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" value={form.metodo_pago} onChange={e=>setForm({...form,metodo_pago:e.target.value})}><option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option><option value="tarjeta">Tarjeta</option><option value="credito">Crédito (paga Tesorería)</option></select></div>
-        <div><label className="text-xs text-gray-500 block mb-1">Nota</label><input className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" placeholder="Opcional" value={form.nota} onChange={e=>setForm({...form,nota:e.target.value})}/></div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
+        <div><label className="text-xs text-gray-500 block mb-1">Proveedor / tienda</label>
+          <select className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" value={cab.proveedor_id} onChange={e=>setCab({...cab,proveedor_id:e.target.value})}>
+            <option value="">Seleccionar...</option>
+            {proveedores.map(p=><option key={p.id} value={p.id}>{p.nombre}</option>)}
+          </select></div>
+        <div><label className="text-xs text-gray-500 block mb-1">Método de pago</label>
+          <select className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" value={cab.metodo_pago} onChange={e=>setCab({...cab,metodo_pago:e.target.value})}>
+            <option value="efectivo">Efectivo</option><option value="transferencia">Transferencia</option>
+            <option value="tarjeta">Tarjeta</option><option value="credito">Crédito (paga Tesorería)</option>
+          </select></div>
+        <div><label className="text-xs text-gray-500 block mb-1">Nota / referencia del ticket</label>
+          <input className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm" placeholder="Opcional" value={cab.nota} onChange={e=>setCab({...cab,nota:e.target.value})}/></div>
       </div>
-      <Btn onClick={handleSave} disabled={saving||!form.catalogo_id||!form.proveedor_id||form.cantidad<=0}>{saving?"Guardando...":"Registrar compra"}</Btn>
+
+      <div className="border-t border-gray-100 pt-3">
+        <p className="text-xs font-semibold text-gray-600 uppercase mb-2">Qué se compró</p>
+
+        {lineas.length>0&&<div className="border border-gray-200 rounded-lg overflow-hidden mb-3">
+          <table className="w-full text-sm"><tbody>
+            {lineas.map((l,i)=>{const ins=insDe(l.insumo_id);const g=esGasto(ins);
+              const u=l.cantidad>0?l.costo_total/l.cantidad:0;
+              return(<tr key={i} className="border-b border-gray-100 last:border-0">
+                <td className="px-3 py-2 font-medium text-gray-800">{ins?.nombre||"?"}
+                  <span className={`ml-2 text-[10px] px-1.5 py-0.5 rounded ${g?"bg-amber-100 text-amber-800":"bg-teal-100 text-teal-800"}`}>{g?"a gasto":"a inventario"}</span></td>
+                <td className="px-3 py-2 text-right text-gray-700 whitespace-nowrap">{fmtCant(l.cantidad,uB(ins))}</td>
+                <td className="px-3 py-2 text-right text-gray-500 text-xs whitespace-nowrap">{fmt(u)}/{uB(ins)}</td>
+                <td className="px-3 py-2 text-right font-bold whitespace-nowrap">{fmt(l.costo_total)}</td>
+                <td className="px-2 py-2 text-right"><button onClick={()=>quitar(i)} className="text-red-600 text-xs font-bold px-2 hover:bg-red-50 rounded">Quitar</button></td>
+              </tr>);})}
+            <tr className="bg-gray-50"><td className="px-3 py-2 font-bold text-gray-700" colSpan="3">Total del ticket</td>
+              <td className="px-3 py-2 text-right font-bold text-lg">{fmt(total)}</td><td></td></tr>
+          </tbody></table>
+        </div>}
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 items-end">
+          <div className="col-span-2"><label className="text-xs text-gray-500 block mb-1">Insumo</label>
+            <BuscadorIngrediente key={nBusq}
+              placeholder="Escribe para buscar el insumo…"
+              opciones={comprables.map(i=>({value:i.id,label:i.nombre,
+                extra:`${i.unidad_base||""}${i.tipo_control==="gasto"?" · gasto":""}`}))}
+              onPick={o=>setNueva(n=>({...n,insumo_id:o.value}))}/>
+            {insNueva&&<p className="text-xs mt-1 text-teal-700">Seleccionado: <b>{insNueva.nombre}</b> — se captura en <b>{uB(insNueva)}</b>
+              {esGasto(insNueva)&&<span className="text-amber-700"> · es gasto, no entra al inventario</span>}</p>}
+          </div>
+          <div><label className="text-xs text-gray-500 block mb-1">Cuánto entra{insNueva?` (${uB(insNueva)})`:""}</label>
+            <input type="number" min="0" step="any" className={`w-full border rounded-lg px-3 py-1.5 text-sm ${avisoCant?"border-red-400 bg-red-50":"border-gray-200"}`}
+              value={nueva.cantidad||""} onChange={e=>setNueva({...nueva,cantidad:parseFloat(e.target.value)||0})}/></div>
+          <div><label className="text-xs text-gray-500 block mb-1">Cuánto costó en total</label>
+            <input type="number" min="0" step="0.01" className={`w-full border rounded-lg px-3 py-1.5 text-sm ${avisoPrecio?(avisoPrecio.grave?"border-red-400 bg-red-50":"border-amber-400 bg-amber-50"):"border-gray-200"}`}
+              value={nueva.costo_total||""} onChange={e=>setNueva({...nueva,costo_total:parseFloat(e.target.value)||0})}/></div>
+        </div>
+
+        {insNueva&&<p className="mt-2 text-[11px] text-gray-500">{pistaDe(insNueva)}</p>}
+        {unitNueva>0&&insNueva&&<p className="mt-1 text-xs text-gray-600">
+          Sale a <b>{fmt(unitNueva)} por {uB(insNueva)}</b>
+          {promedioDe(insNueva)>0&&<span className="text-gray-500"> · promedio actual {fmt(promedioDe(insNueva))}</span>}
+        </p>}
+        {avisoCant&&<p className="mt-1 text-[11px] text-red-700 font-semibold leading-snug">Entrarían {avisoCant}</p>}
+        {avisoPrecio&&<p className={`mt-1 text-[11px] font-semibold leading-snug ${avisoPrecio.grave?"text-red-700":"text-amber-700"}`}>
+          {avisoPrecio.grave?"⚠ ":""}{avisoPrecio.txt}</p>}
+
+        <button onClick={agregar} disabled={!nueva.insumo_id||nueva.cantidad<=0||nueva.costo_total<=0}
+          className="mt-3 text-sm font-semibold px-3 py-1.5 rounded-lg border-2 disabled:opacity-40"
+          style={{borderColor:"#e2a52a",color:"#b07d12"}}>+ Agregar al ticket</button>
+      </div>
+
+      <div className="border-t border-gray-100 mt-4 pt-3">
+        <Btn onClick={guardar} disabled={saving||!cab.proveedor_id||lineas.length===0}>
+          {saving?"Registrando...":`Comprar e ingresar a inventario${lineas.length?" · "+fmt(total):""}`}
+        </Btn>
+        {lineas.length===0&&<p className="text-xs text-gray-500 mt-2">Agrega al menos un insumo al ticket.</p>}
+      </div>
     </div>
 
-    {recientes.length>0&&<div className="bg-white border border-gray-200 rounded-xl overflow-hidden"><table className="w-full text-sm"><thead className="bg-gray-50"><tr>
-      {["Fecha","Artículo","Proveedor","Cant","Costo u.","Total","Pago"].map(h=><th key={h} className={`px-3 py-2.5 font-semibold text-gray-600 text-xs uppercase ${["Cant","Costo u.","Total"].includes(h)?"text-right":"text-left"}`}>{h}</th>)}
-    </tr></thead><tbody>{recientes.map(c=>{
-      const cat=catalogo.find(x=>x.id===c.catalogo_id)||{};
-      const prov=proveedores.find(x=>x.id===c.proveedor_id)||{};
-      return(<tr key={c.id} className="border-t border-gray-100">
-        <td className="px-3 py-2 text-gray-600 text-xs">{new Date(c.fecha||c.created_at).toLocaleDateString("es-MX")}</td>
-        <td className="px-3 py-2 font-medium text-gray-800">{cat.articulo||"?"}</td>
+    {tickets.length>0&&<div className="bg-white border border-gray-200 rounded-xl overflow-hidden"><table className="w-full text-sm"><thead className="bg-gray-50"><tr>
+      {["Folio","Fecha","Proveedor","Qué se compró","Total","Pago"].map(h=><th key={h} className={`px-3 py-2.5 font-semibold text-gray-600 text-xs uppercase ${h==="Total"?"text-right":"text-left"}`}>{h}</th>)}
+    </tr></thead><tbody>{tickets.map(t=>{
+      const prov=proveedores.find(x=>x.id===t.proveedor_id)||{};
+      return(<tr key={t.k} className="border-t border-gray-100 align-top">
+        <td className="px-3 py-2 font-mono text-xs text-gray-700">{t.folio||<span className="text-gray-400">sin folio</span>}</td>
+        <td className="px-3 py-2 text-gray-600 text-xs whitespace-nowrap">{t.fecha?new Date(t.fecha+"T12:00:00").toLocaleDateString("es-MX"):"-"}</td>
         <td className="px-3 py-2 text-gray-600 text-xs">{prov.nombre||"?"}</td>
-        <td className="px-3 py-2 text-right">{c.cantidad} {cat.unidad_clave||""}</td>
-        <td className="px-3 py-2 text-right">{fmt(c.costo_unitario)}</td>
-        <td className="px-3 py-2 text-right font-bold">{fmt(c.costo_total)}</td>
-        <td className="px-3 py-2"><Badge v={c.metodo_pago==="credito"?"warning":c.metodo_pago==="efectivo"?"success":"info"}>{c.metodo_pago}</Badge></td>
+        <td className="px-3 py-2 text-gray-800 text-xs">{t.lineas.map((l,i)=>
+          <div key={i}>{nombreLinea(l)} <span className="text-gray-500">· {fmtCant(parseFloat(l.cantidad)||0,unidadLinea(l))}</span></div>)}</td>
+        <td className="px-3 py-2 text-right font-bold whitespace-nowrap">{fmt(t.total)}</td>
+        <td className="px-3 py-2"><Badge v={t.metodo_pago==="credito"?"warning":t.metodo_pago==="efectivo"?"success":"info"}>{t.metodo_pago}</Badge></td>
       </tr>);})}</tbody></table></div>}
   </div>);
 }
@@ -3513,14 +3671,31 @@ function SucursalInvView({invSucursal,setInvSucursal,movSucursal,setMovSucursal,
   // que nunca se recibió ni se produjo era invisible: las 25 preparaciones y 38
   // insumos activos no se podían contar. Los que no tienen fila entran con
   // existencia 0 y `sinFila`, y la fila se crea al cerrar el conteo.
+  // v7.41: el filtro es el MISMO para los dos lados. Antes sólo se aplicaba a
+  // los insumos SIN fila, así que bastaba con tener fila —aunque fuera en
+  // cero, de tipo gasto o dado de baja— para salir en la hoja de conteo.
+  // Así volvió la wafflera: dirección la sacó el 7-oct dejando la fila en
+  // cero, y el conteo del 1-nov la reintegró por $3,999 porque cocina vio el
+  // aparato en la cocina y escribió 1. Sacar algo del inventario no servía de
+  // nada si el siguiente conteo lo volvía a ofrecer.
+  // `ins.id` no es un detalle: la app carga sólo los insumos activos
+  // (línea 4491), así que la fila de un insumo dado de baja queda huérfana y
+  // su `ins` es {}. Sin esta condición esas filas salían en la hoja como "?"
+  // con su caja para contar, y cualquiera podía reingresarlas.
+  const seCuenta=(ins)=>!!ins&&!!ins.id&&ins.activo!==false&&ins.tipo_control!=="gasto";
+  const conFilaTodas=invSucursal.filter(i=>!sucId||i.sucursal_id===sucId)
+    .map(i=>({...i,ins:insumos.find(x=>x.id===i.insumo_id)||{},sinFila:false}));
   const rows=(()=>{
-    const conFila=invSucursal.filter(i=>!sucId||i.sucursal_id===sucId)
-      .map(i=>({...i,ins:insumos.find(x=>x.id===i.insumo_id)||{},sinFila:false}));
-    const yaEstan=new Set(conFila.map(r=>r.insumo_id));
-    const sinFila=insumos.filter(x=>x.activo!==false&&x.tipo_control!=="gasto"&&!yaEstan.has(x.id))
+    const conFila=conFilaTodas.filter(r=>seCuenta(r.ins));
+    const yaEstan=new Set(conFilaTodas.map(r=>r.insumo_id));
+    const sinFila=insumos.filter(x=>seCuenta(x)&&!yaEstan.has(x.id))
       .map(x=>({id:null,sucursal_id:sucId,insumo_id:x.id,existencia:0,costo_promedio:0,ins:x,sinFila:true}));
     return [...conFila,...sinFila].sort((a,b)=>(a.ins.nombre||"").localeCompare(b.ins.nombre||""));
   })();
+  // Nada se esconde en silencio: lo que queda fuera pero todavía arrastra
+  // existencia se muestra aparte, para que se note y se corrija.
+  const excluidosConSaldo=conFilaTodas.filter(r=>!seCuenta(r.ins)
+    && Math.abs(parseFloat(r.existencia)||0)>0.0001);
   const valor=rows.reduce((s,i)=>s+Math.max(0,parseFloat(i.existencia)||0)*costoInsumo(i.insumo_id,invSucursal,catalogo),0);
   const hoy=new Date();const mesInicio=new Date(hoy.getFullYear(),hoy.getMonth(),1).toISOString().split("T")[0];
   const mermaMes=mermas.filter(m=>(m.fecha||"")>=mesInicio).reduce((s,m)=>s+parseFloat(m.costo_total||0),0);
@@ -3865,6 +4040,17 @@ function SucursalInvView({invSucursal,setInvSucursal,movSucursal,setMovSucursal,
     </div>}
 
     {tab==="conteo"&&<div>
+      {/* v7.41: lo que ya no se cuenta pero todavía trae existencia se avisa
+          aquí. Esconderlo sin decir nada sería cambiar un error visible por
+          uno invisible, que es peor. */}
+      {excluidosConSaldo.length>0&&<div className="bg-amber-50 border border-amber-300 rounded-xl p-3 mb-4">
+        <p className="text-xs font-bold text-amber-900 mb-1">Fuera de la hoja de conteo, pero con existencia</p>
+        <p className="text-[11px] text-amber-800 mb-2">Estos ya no se cuentan porque son gasto directo o están dados de baja. Si traen existencia es un saldo viejo que quedó colgado: avisa a dirección para que lo ajuste. No los vuelvas a capturar aquí.</p>
+        {excluidosConSaldo.map(r=>(<div key={r.insumo_id} className="flex justify-between text-[11px] text-amber-900 py-0.5 border-t border-amber-200">
+          <span>{r.ins.nombre||"(insumo dado de baja)"} {!r.ins.id?<Badge v="default">dado de baja</Badge>:r.ins.tipo_control==="gasto"?<Badge v="default">gasto</Badge>:<Badge v="default">inactivo</Badge>}</span>
+          <span className="font-semibold">{fmtCant(r.existencia,r.ins.unidad_base||"")}</span>
+        </div>))}
+      </div>}
       {resConteo&&<div className="bg-white border-2 rounded-xl p-4 mb-4" style={{borderColor:resConteo.neto>0?"#bb4430":"#0e918b"}}>
         <div className="flex items-center justify-between flex-wrap gap-2 mb-2"><h3 className="text-sm font-bold text-gray-800">Conteo cerrado — {resConteo.folio}</h3><button onClick={()=>setResConteo(null)} className="text-xs text-gray-400 hover:text-gray-600">Ocultar ✕</button></div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -5040,22 +5226,58 @@ function App(){
         setPedidoDetalle(pedidoDetalle.map(d=>{if(d.pedido_id===pedId&&proveedores.find(pr=>pr.id===d.proveedor_id)?.tipo_flujo==="Almacen interno"){return{...d,cantidad:cantSurtida[d.id]||0};}return d;}));
         alert("Pedido surtido con PEPS — lotes e inventario actualizados");
       }}/>}
-      {view==="dashboard"&&<DashboardView pedidos={pedidos} catalogo={catalogo} proveedores={proveedores} pedidoDetalle={pedidoDetalle} inventario={inventario} comprasDirectas={comprasDirectas} gastosOp={gastosOp} ventas={ventas}/>}
+      {view==="dashboard"&&<DashboardView pedidos={pedidos} catalogo={catalogo} proveedores={proveedores} pedidoDetalle={pedidoDetalle} inventario={inventario} comprasDirectas={comprasDirectas} gastosOp={gastosOp} ventas={ventas} insumos={insumos}/>}
       {view==="ventas_dash"&&["admin","compras","finanzas","sucursal"].includes(rol)&&<VentasDashboardView ventas={ventas} ventaDetalle={ventaDetalle} productosVenta={productosVenta} gastosOp={gastosOp}/>}
       {view==="catalogo"&&rol==="admin"&&<CatalogoView catalogo={catalogo} setCatalogo={setCatalogo} proveedores={proveedores} setProveedores={setProveedores} unidades={unidades} inventario={inventario} flujos={flujos} insumos={insumos} setInsumos={setInsumos} recetas={recetas}/>}
       {view==="recepcion"&&rol==="sucursal"&&<RecepcionView pedidos={pedidos} pedidoDetalle={pedidoDetalle} proveedores={proveedores} provEstatus={provEstatus} catalogo={catalogo} recepciones={recepciones} recepcionDetalle={recepcionDetalle} onRecibir={handleRecibir}/>}
-      {view==="compras_directas"&&["sucursal","admin","compras","finanzas"].includes(rol)&&<ComprasDirectasView comprasDirectas={comprasDirectas} setComprasDirectas={setComprasDirectas} catalogo={catalogo} proveedores={proveedores} invSucursal={invSucursal} insumos={insumos} onEntrada={async(catId,cant,costoU)=>{
-        const sucId=sucursales[0]?.id;if(!sucId)return;
-        const cat=catalogo.find(c=>c.id===catId);if(!cat?.insumo_id)return;
-        const ins=insumos.find(x=>x.id===cat.insumo_id);
-        const contenido=parseFloat(cat.contenido)||1;
-        if(ins?.tipo_control==="gasto"){
-          const monto=Math.round(cant*costoU*100)/100;
-          if(monto>0){const g=await sbPost("gastos_operativos",{categoria:ins.categoria_gasto||"Insumos generales",descripcion:`${cat.articulo} × ${cant} (compra directa)`,monto,metodo_pago:"transferencia",fecha:new Date().toISOString().split("T")[0],registrado_por:"sistema",nota:"Auto: insumo tipo gasto"});if(g&&g[0])setGastosOp(prev=>[g[0],...prev]);}
-          return;
+      {view==="compras_directas"&&["sucursal","admin","compras","finanzas"].includes(rol)&&<ComprasDirectasView comprasDirectas={comprasDirectas} setComprasDirectas={setComprasDirectas} catalogo={catalogo} proveedores={proveedores} invSucursal={invSucursal} insumos={insumos} onRegistrar={async(payload)=>{
+        // v7.42 — Una sola llamada. La base genera folio, pedido, recepción,
+        // líneas, entrada a inventario y gasto en UNA transacción: o pasa todo
+        // o no pasa nada. Antes eran dos escrituras sueltas desde aquí y si la
+        // segunda fallaba quedaba la compra sin su entrada al inventario.
+        // v7.43: cada línea va como {insumo_id, cantidad, costo_total}, con la
+        // cantidad YA en unidad base. No se manda presentación, y por eso no
+        // hay `contenido` que pueda convertir mal.
+        const sucId=sucursales[0]?.id;
+        if(!sucId)return{ok:false,error:"No hay sucursal configurada."};
+        const r=await sbPostE("rpc/fn_registrar_compra_directa",{
+          p_proveedor_id:payload.proveedor_id,
+          p_sucursal_id:sucId,
+          p_metodo_pago:payload.metodo_pago,
+          p_lineas:payload.lineas,
+          p_nota:payload.nota,
+          p_registrado_por:rol,
+        });
+        if(!r.data){
+          // El motivo técnico y la explicación van SIEMPRE juntos. Con `||`
+          // entre los dos, un fallo de red traía "Failed to fetch" —que es
+          // truthy— y cocina se quedaba sin saber que era el internet.
+          const e=r.error||{};
+          const motivo=e.message||e.hint||e.details||"La app no recibió respuesta del servidor.";
+          const guia=r.status===0
+            ?"Parece un problema de conexión: revisa el internet de la sucursal y vuelve a intentar."
+            :`Código ${r.status}. Manda esta pantalla a dirección si se repite.`;
+          return{ok:false,error:`${motivo}\n\n${guia}`};
         }
-        const r=await entradaSucursalDB(invSucursal,sucId,cat.insumo_id,cant*contenido,costoU/contenido,"entrada_compra_directa",{nota:`Compra directa: ${cant} × ${cat.articulo}`,registrado_por:rol});
-        setInvSucursal(r.invList);if(r.mov)setMovSucursal(prev=>[...prev,r.mov]);
+        const out=Array.isArray(r.data)?r.data[0]:r.data;
+        // Se vuelve a bajar sólo lo que esta compra tocó. Es poco y pasa sólo
+        // al guardar, pero evita que la pantalla quede mintiendo hasta el
+        // próximo refresh.
+        const [cds,inv,movs,peds,recs,gops]=await Promise.all([
+          sbGet("compras_directas",`folio=eq.${out.folio}`),
+          sbGet("inventario_sucursal"),
+          sbGet("movimientos_sucursal",`recepcion_id=eq.${out.recepcion_id}`),
+          sbGet("pedidos",`id=eq.${out.pedido_id}`),
+          sbGet("recepciones",`id=eq.${out.recepcion_id}`),
+          out.a_gasto>0?sbGet("gastos_operativos",`descripcion=like.*${out.folio}*`):Promise.resolve([]),
+        ]);
+        if(cds.length)setComprasDirectas(prev=>[...cds,...prev]);
+        if(inv.length)setInvSucursal(inv);
+        if(movs.length)setMovSucursal(prev=>[...prev,...movs]);
+        if(peds.length)setPedidos(prev=>[...peds,...prev]);
+        if(recs.length)setRecepciones(prev=>[...prev,...recs]);
+        if(gops.length)setGastosOp(prev=>[...gops,...prev]);
+        return{ok:true,...out};
       }}/>}
       {view==="ventas"&&["admin","compras","sucursal","finanzas"].includes(rol)&&<VentasSRView productosVenta={productosVenta} setProductosVenta={setProductosVenta} productosInactivos={productosInactivos} setProductosInactivos={setProductosInactivos} recetas={recetas} setRecetas={setRecetas} ventas={ventas} ventaDetalle={ventaDetalle} catalogo={catalogo} insumos={insumos} invSucursal={invSucursal} reglasTicket={reglasTicket} setReglasTicket={setReglasTicket} onImport={handleImportVentas} rol={rol}/>}
       {view==="recetario"&&["admin","compras","sucursal","finanzas"].includes(rol)&&<VentasSRView key="recetario" tabInicial="productos" productosVenta={productosVenta} setProductosVenta={setProductosVenta} productosInactivos={productosInactivos} setProductosInactivos={setProductosInactivos} recetas={recetas} setRecetas={setRecetas} ventas={ventas} ventaDetalle={ventaDetalle} catalogo={catalogo} insumos={insumos} invSucursal={invSucursal} reglasTicket={reglasTicket} setReglasTicket={setReglasTicket} onImport={handleImportVentas} rol={rol}/>}
