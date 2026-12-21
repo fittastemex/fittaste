@@ -139,7 +139,13 @@ const approx=(a,b,tol=0.02)=>Math.abs(a-b)<=tol;
   await page.waitForTimeout(400);
   check("P0.2 la contraseña de admin NO sirve para el acceso de Fernanda",
     await page.getByText("Contraseña incorrecta").isVisible());
-  await page.locator("input[type=password]").fill("fer2026fit");
+  // v7.44: contraseña rotada al salir de la empresa quien usaba este acceso.
+  check("P0.2b la contraseña ANTERIOR ya no sirve",
+    await (async()=>{await page.locator("input[type=password]").fill("fer2026fit");
+      await page.getByRole("button",{name:"Ingresar"}).click();
+      await page.waitForTimeout(400);
+      return page.getByText("Contraseña incorrecta").isVisible();})());
+  await page.locator("input[type=password]").fill("nube2027fit");
   await page.getByRole("button",{name:"Ingresar"}).click();
   await page.getByText("Fit Taste Roma").waitFor({timeout:20000});
   check("P0.3 Fernanda entra y ve Catálogo e insumos (módulo de admin)",
