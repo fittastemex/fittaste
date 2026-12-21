@@ -36,7 +36,7 @@ if(_envParam&&ENTORNOS[_envParam]){try{localStorage.setItem("ft_env",_envParam);
 let ENV_ID="prod";try{if(ENTORNOS[localStorage.getItem("ft_env")])ENV_ID=localStorage.getItem("ft_env");}catch(e){}
 const SB=ENTORNOS[ENV_ID].url;
 const KEY=ENTORNOS[ENV_ID].key;
-const V="7.43";
+const V="7.44";
 const H={apikey:KEY,Authorization:`Bearer ${KEY}`,"Content-Type":"application/json"};
 
 // Pagina de 1000 en 1000: PostgREST devuelve máx. 1000 filas por petición, y
@@ -596,7 +596,11 @@ const PASSWORDS={
   proveedor:"prov2026",
   almacen:"almacen2026",
   finanzas:"finanzas2026",
-  fernanda:"fer2026fit" // acceso individual con permisos de admin (v7.15: también en producción)
+  // v7.15: acceso individual con permisos de admin, para configurar catálogo
+  // e insumos sin compartir la contraseña de dirección.
+  // v7.44: contraseña rotada al salir de la empresa quien la usaba. La
+  // anterior (fer2026fit) ya no sirve.
+  fernanda:"nube2027fit"
 };
 
 // ======================== LOGIN ========================
