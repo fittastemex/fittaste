@@ -1,0 +1,66 @@
+-- CORR-20261224: Yerinha Arzate Yedra pasa de "Compra manual" a "Commodity".
+--
+-- EL CANDADO QUE SE ABRE
+--
+-- Yerinha vende res, y el precio por kilo sólo se conoce cuando entrega con la
+-- factura física. Dirección lo dijo así: "como es res, el precio puede variar,
+-- y hasta que lo manda y entrega la factura yo sé qué precio por kg es".
+--
+-- Clasificada como "Compra manual", eso es imposible de capturar a tiempo:
+--
+--   · el botón "Cerrar compra" sólo aparece con `allProvPrice`, es decir
+--     cuando TODAS las líneas ya tienen precio real (index.html, bloque de
+--     acciones por proveedor);
+--   · y la pantalla de recepción sólo muestra bloques cuyo estatus esté en
+--     ['enviado','precios_capturados','completo','surtido'] — un bloque en
+--     'pendiente' es invisible para la sucursal.
+--
+-- O sea: dirección no puede poner un precio que todavía no existe, y por eso
+-- cocina no puede recibir la carne que ya tiene en la mano.
+--
+-- LO QUE ESO PROVOCÓ
+--
+-- El 23-dic cocina recibió 11.20 kg de arrachera y la cargó a
+-- PED-20261123-005 (23 de noviembre) en vez de PED-20261221-001 (21 de
+-- diciembre). No fue descuido: el bloque de diciembre estaba en 'pendiente' y
+-- era invisible; el de noviembre era el único de Yerinha que aparecía. Ambos
+-- pedidos tienen exactamente 11.20 kg a $250, así que en la lista se ven
+-- idénticos. La recepción se reasignó aparte (CORR-20261224, nota en la propia
+-- recepción); el inventario nunca se movió: una sola entrada de 11,200 g.
+--
+-- CÓMO QUEDA COMO COMMODITY
+--
+--   1. Aparece "Enviar a Yerinha", que pasa el bloque a 'enviado' SIN pedir
+--      precio (y el pedido a 'en_proceso').
+--   2. Queda visible para recepción de inmediato.
+--   3. Cocina captura el precio real del kilo al recibir: la pantalla de
+--      recepción lo pide por línea desde la v7.23, y si lo dejan vacío sólo
+--      avisa — el código es explícito, "nunca para impedir nada".
+--
+-- Y corrige de paso el cotejo con tesorería: pasa de `cfdi.total` (precio de
+-- anaquel con IVA, que es lo que corresponde a una compra manual) a
+-- `cfdi.subtotal - coalesce(cfdi.descuento,0)`, que es la llave correcta para
+-- un proveedor que emite factura formal. Hoy está mal y se arregla solo.
+--
+-- Idempotente: si ya quedó en Commodity, no cambia nada. Reversible con el
+-- mismo update apuntando a 'Compra manual'. No toca ningún dato histórico:
+-- pedidos, recepciones y kárdex quedan igual.
+
+update tes_proveedores
+   set tipo_flujo_id = (select id from tipos_flujo_costo where nombre = 'Commodity')
+ where nombre like 'Yerinha%'
+   and tipo_flujo_id is distinct from (select id from tipos_flujo_costo where nombre = 'Commodity');
+
+-- ============================================================================
+-- VERIFICACIÓN (correr después)
+-- ============================================================================
+-- select p.nombre, tf.nombre as flujo
+--   from tes_proveedores p
+--   join tipos_flujo_costo tf on tf.id = p.tipo_flujo_id
+--  where p.nombre like 'Yerinha%';            -- esperado: Commodity
+--
+-- select pedido_folio, tipo_flujo, cotejar_contra
+--   from v_pedidos_tesoreria
+--  where proveedor_nombre like 'Yerinha%'
+--  order by fecha_pedido desc limit 3;        -- esperado: subtotal - descuento
+-- ============================================================================
